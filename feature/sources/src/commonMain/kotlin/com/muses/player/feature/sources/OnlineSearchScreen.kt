@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -79,6 +80,7 @@ fun OnlineSearchScreen(
 ) {
     val state by viewModel.state.collectAsState()
     val recentSearches by viewModel.recentSearches.collectAsState()
+    val suggestions by viewModel.suggestions.collectAsState()
     val libraryResults by viewModel.libraryResults.collectAsState()
     val lyricResults by viewModel.lyricResults.collectAsState()
     val playlistStore = koinInject<com.muses.player.core.data.repository.UserPlaylistStore>()
@@ -201,14 +203,20 @@ fun OnlineSearchScreen(
             }
 
             when {
-                state.keyword.isNotBlank() && state.keyword.trim() != state.searchedKeyword -> {
-                    Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                        Text("正在更新搜索…", color = scheme.onSurfaceVariantSummary)
-                    }
-                }
+                // 输入阶段只给建议、不出歌：点建议词或按键盘搜索键才进入结果列表。
                 !state.searched -> {
-                    RecentSearches(recentSearches, viewModel::searchHistory, viewModel::removeHistory,
-                        viewModel::clearHistory, Modifier.weight(1f))
+                    if (state.keyword.isNotBlank()) {
+                        SearchSuggestions(
+                            keyword = state.keyword.trim(),
+                            history = recentSearches,
+                            suggestions = suggestions,
+                            onSearch = viewModel::searchHistory,
+                            modifier = Modifier.weight(1f),
+                        )
+                    } else {
+                        RecentSearches(recentSearches, viewModel::searchHistory, viewModel::removeHistory,
+                            viewModel::clearHistory, Modifier.weight(1f))
+                    }
                 }
                 else -> {
                     MusesRefreshableContent(onRefresh = viewModel::refresh) {
@@ -293,6 +301,77 @@ fun OnlineSearchScreen(
                         }
                     }
                     }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 输入阶段的搜索建议：只列出「可点的搜索词」，不展示任何歌曲。
+ * 点任意一项（含「搜索当前输入」）或者按键盘搜索键，才真正发起搜索。
+ */
+@Composable
+private fun SearchSuggestions(
+    keyword: String,
+    history: List<String>,
+    suggestions: List<String>,
+    onSearch: (String) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val colors = MiuixTheme.colorScheme
+    val matched = remember(keyword, history, suggestions) {
+        val matchingHistory = history.asSequence()
+            .filter { it.contains(keyword, ignoreCase = true) }
+        (matchingHistory + suggestions.asSequence())
+            .filter { it.isNotBlank() && !it.equals(keyword, ignoreCase = true) }
+            .distinctBy { it.lowercase() }
+            .take(8)
+            .toList()
+    }
+    Column(
+        modifier.fillMaxWidth()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp)
+            .padding(top = 12.dp,
+                bottom = 24.dp + com.muses.player.core.ui.theme.LocalBottomChromePadding.current),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(14.dp))
+                .background(colors.primary.copy(alpha = 0.10f))
+                .clickable { onSearch(keyword) }
+                .padding(horizontal = 14.dp, vertical = 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(TablerIcons.Search, null, Modifier.size(18.dp), tint = colors.primary)
+            Spacer(Modifier.width(10.dp))
+            Text("搜索「$keyword」", fontSize = 15.sp, color = colors.primary,
+                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+        }
+        if (matched.isNotEmpty()) {
+            matched.forEach { word ->
+                Row(
+                    Modifier.fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .clickable { onSearch(word) }
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Icon(TablerIcons.Search, null, Modifier.size(15.dp),
+                        tint = colors.onSurfaceVariantSummary)
+                    Spacer(Modifier.width(10.dp))
+                    top.yukonga.miuix.kmp.basic.Text(text = buildAnnotatedString {
+                        append(word)
+                        var start = word.indexOf(keyword, ignoreCase = true)
+                        while (keyword.isNotEmpty() && start >= 0) {
+                            val end = start + keyword.length
+                            addStyle(SpanStyle(color = colors.primary), start, end)
+                            start = word.indexOf(keyword, startIndex = end, ignoreCase = true)
+                        }
+                    }, fontSize = 14.sp, color = colors.onSurface,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 }
             }
         }

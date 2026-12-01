@@ -38,7 +38,10 @@ class OnlineSearchInteractionTest {
         }
     }
 
-    private fun workflow(block: suspend TestScope.(OnlineSearchViewModel, Provider, Playback) -> Unit) = runTest {
+    private fun workflow(
+        suggest: suspend (String) -> List<String> = { emptyList() },
+        block: suspend TestScope.(OnlineSearchViewModel, Provider, Playback) -> Unit,
+    ) = runTest {
         Dispatchers.setMain(StandardTestDispatcher(testScheduler))
         val provider = Provider()
         val playback = Playback()
@@ -51,6 +54,7 @@ class OnlineSearchInteractionTest {
             proxy<SongRepository> { _, _ -> flowOf(emptyList<Song>()) },
             proxy<AlbumRepository> { _, _ -> flowOf(emptyList<com.muses.player.core.model.Album>()) },
             proxy<ArtistRepository> { _, _ -> flowOf(emptyList<com.muses.player.core.model.Artist>()) },
+            suggestionProvider = SearchSuggestionProvider { suggest(it) },
         )
         try { block(vm, provider, playback) } finally {
             vm.viewModelScope.cancel()
@@ -58,23 +62,65 @@ class OnlineSearchInteractionTest {
         }
     }
 
-    @Test fun `暂停输入才搜索且支持单个字母`() = workflow { vm, provider, _ ->
+    @Test fun `输入阶段不产生结果只产生建议`() = workflow(
+        suggest = { listOf("abc", "  abc ", "", "A") },
+    ) { vm, provider, _ ->
         vm.updateKeyword("a")
         runCurrent()
-        advanceTimeBy(349)
+        advanceTimeBy(199)
         runCurrent()
-        assertTrue(provider.calls.isEmpty())
+        assertTrue(vm.suggestions.value.isEmpty())
         advanceTimeBy(1)
         runCurrent()
-        assertEquals(listOf("a" to 1), provider.calls)
-        vm.updateKeyword("ab")
+        assertTrue(provider.calls.isEmpty())
+        assertFalse(vm.state.value.searched)
+        assertEquals(0, vm.state.value.totalResults)
+        assertEquals(listOf("abc"), vm.suggestions.value)
+        vm.searchHistory(vm.suggestions.value.single())
         runCurrent()
-        advanceTimeBy(200)
-        vm.updateKeyword("abc")
+        assertTrue(vm.state.value.searched)
+        assertEquals(1, vm.state.value.totalResults)
+        assertEquals("abc", vm.state.value.searchedKeyword)
+        assertTrue(vm.suggestions.value.isEmpty())
+    }
+
+    @Test fun `旧联想晚到时忽略且重复输入复用缓存`() {
+        val pending = CompletableDeferred<List<String>>()
+        val requests = mutableListOf<String>()
+        workflow(suggest = { keyword ->
+            requests += keyword
+            if (keyword == "旧") withContext(NonCancellable) { pending.await() }
+            else (1..12).map { "$keyword$it" }
+        }) { vm, provider, _ ->
+            vm.updateKeyword("旧")
+            advanceTimeBy(201)
+            vm.updateKeyword("新")
+            advanceTimeBy(201)
+            val words = (1..8).map { "新$it" }
+            assertEquals(words, vm.suggestions.value)
+            pending.complete(listOf("旧词"))
+            runCurrent()
+            assertEquals(words, vm.suggestions.value)
+            vm.updateKeyword("其他")
+            vm.updateKeyword("新")
+            assertEquals(words, vm.suggestions.value)
+            assertEquals(listOf("旧", "新"), requests)
+            vm.search()
+            runCurrent()
+            assertEquals(listOf("新" to 1), provider.calls)
+        }
+    }
+
+    @Test fun `联想失败仍可提交原输入`() = workflow(
+        suggest = { error("离线") },
+    ) { vm, provider, _ ->
+        vm.updateKeyword("原词")
+        advanceTimeBy(201)
+        assertTrue(vm.suggestions.value.isEmpty())
+        assertTrue(provider.calls.isEmpty())
+        vm.search()
         runCurrent()
-        advanceTimeBy(350)
-        runCurrent()
-        assertEquals(listOf("a" to 1, "abc" to 1), provider.calls)
+        assertEquals(listOf("原词" to 1), provider.calls)
     }
 
     @Test fun `手动搜索立即执行且不会重复自动提交`() = workflow { vm, provider, _ ->
@@ -96,10 +142,10 @@ class OnlineSearchInteractionTest {
         runCurrent()
         advanceTimeBy(500)
         runCurrent()
-        assertEquals(listOf("歌曲" to 1), provider.calls)
         assertFalse(vm.state.value.searched)
         assertFalse(vm.state.value.searching)
         assertEquals(0, vm.state.value.totalResults)
+        assertTrue(vm.suggestions.value.isEmpty())
     }
 
     @Test fun `输入改动立即作废尚未返回的旧请求`() = workflow { vm, provider, _ ->
@@ -114,7 +160,8 @@ class OnlineSearchInteractionTest {
         old.complete(result("旧", 1))
         runCurrent()
         assertEquals(0, vm.state.value.totalResults)
-        advanceTimeBy(350)
+        // 改为显式提交：输入本身不再自动发起搜索。
+        vm.search()
         runCurrent()
         assertEquals("新", vm.state.value.platforms.single().results.single().name)
     }
@@ -139,12 +186,13 @@ class OnlineSearchInteractionTest {
         vm.updateKeyword("新")
         vm.setCategory(SearchCategory.ALBUMS)
         runCurrent()
-        assertEquals("新", vm.state.value.searchedKeyword)
         vm.setCategory(SearchCategory.ALL)
         runCurrent()
         advanceTimeBy(500)
         runCurrent()
-        assertEquals(listOf("旧" to 1, "新" to 1), provider.calls)
+        // 切换分类不拿未提交的输入去搜：仍是上一次提交的结果态。
+        assertFalse(vm.state.value.searched)
+        assertEquals(0, vm.state.value.totalResults)
     }
 
     @Test fun `修改输入后旧分页不会混入新结果`() = workflow { vm, provider, _ ->
@@ -158,8 +206,9 @@ class OnlineSearchInteractionTest {
         vm.updateKeyword("新")
         pending.complete(result("旧分页", 2))
         runCurrent()
-        assertEquals(1, vm.state.value.totalResults)
-        advanceTimeBy(350)
+        // 输入一变就作废结果（回到建议态），旧分页不允许留在列表里。
+        assertEquals(0, vm.state.value.totalResults)
+        vm.search()
         runCurrent()
         assertEquals("新", vm.state.value.platforms.single().results.single().name)
     }

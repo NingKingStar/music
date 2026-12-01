@@ -19,8 +19,12 @@ import com.muses.player.core.playback.PlaybackPort
 import com.muses.player.core.search.OnlineSearchResult
 import com.muses.player.core.search.OnlineSearchService
 import com.muses.player.core.search.PlatformSearchOutcome
+import com.muses.player.core.search.SearchSuggestionProvider
+import kotlin.time.TimeMark
+import kotlin.time.TimeSource
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -106,6 +110,7 @@ class OnlineSearchViewModel(
     /** 在线曲目归属的音源 id（脚本仓库按平台路由，此值仅作标识） */
     private val onlineSourceId: String = "online",
     private val historyStore: SearchHistoryStore? = null,
+    private val suggestionProvider: SearchSuggestionProvider? = null,
 ) : ViewModel() {
 
     private val _state = MutableStateFlow(
@@ -119,6 +124,12 @@ class OnlineSearchViewModel(
     val recentSearches = (historyStore?.entries ?: flowOf(emptyList()))
         .catch { emit(emptyList()) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+
+    private val _suggestions = MutableStateFlow<List<String>>(emptyList())
+    val suggestions: StateFlow<List<String>> = _suggestions.asStateFlow()
+    private data class CachedSuggestions(val words: List<String>, val savedAt: TimeMark)
+    private val suggestionCache = linkedMapOf<String, CachedSuggestions>()
+    private var suggestJob: Job? = null
     private var historyJob: Job? = null
     private var draftHistory: String? = null
     private var confirmedHistory: String? = null
@@ -131,6 +142,7 @@ class OnlineSearchViewModel(
         if (!draft) confirmedHistory = keyword
         historyJob = viewModelScope.launch {
             if (draft) delay(1_200)
+            currentCoroutineContext().ensureActive()
             if (keyword != _state.value.keyword.trim()) return@launch
             try {
                 val editedDraft = draftHistory?.takeIf { keyword.startsWith(it) || it.startsWith(keyword) }
@@ -242,6 +254,7 @@ class OnlineSearchViewModel(
         _state.value = _state.value.copy(keyword = value)
         val keyword = value.trim()
         if (keyword == previous) return
+        cancelSuggestions()
         confirmedHistory = null
         historyJob?.cancel()
         cancelPendingSearch()
@@ -266,10 +279,57 @@ class OnlineSearchViewModel(
             )
             return
         }
-        autoSearchJob = viewModelScope.launch {
-            delay(AUTO_SEARCH_DELAY_MS)
-            search(keyword)
+        // 输入变化只刷新建议，不自动搜索：点建议词或按键盘搜索键才进入结果列表。
+        _state.value = _state.value.copy(
+            searched = false,
+            platforms = _state.value.platforms.map {
+                PlatformSearchState(it.platform, it.displayName)
+            },
+        )
+        requestSuggestions(keyword)
+    }
+
+    private fun requestSuggestions(keyword: String) {
+        val provider = suggestionProvider ?: return
+        suggestionCache.remove(keyword)?.let { cached ->
+            if (cached.savedAt.elapsedNow().inWholeMilliseconds < SUGGEST_CACHE_MS) {
+                suggestionCache[keyword] = cached
+                _suggestions.value = cached.words
+                return
+            }
         }
+        suggestJob = viewModelScope.launch {
+            delay(SUGGEST_DELAY_MS)
+            val outcome = try {
+                withTimeoutOrNull(SUGGEST_TIMEOUT_MS) {
+                    provider.suggest(keyword)
+                } ?: return@launch
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                return@launch
+            }
+            // 关键词已经变了就丢掉过期建议。
+            currentCoroutineContext().ensureActive()
+            if (_state.value.searched || keyword != _state.value.keyword.trim()) return@launch
+            val words = outcome.asSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.equals(keyword, ignoreCase = true) }
+                .distinctBy { it.lowercase() }
+                .take(SUGGEST_LIMIT)
+                .toList()
+            if (suggestionCache.size >= SUGGEST_CACHE_SIZE) {
+                suggestionCache.remove(suggestionCache.keys.first())
+            }
+            suggestionCache[keyword] = CachedSuggestions(words, TimeSource.Monotonic.markNow())
+            _suggestions.value = words
+        }
+    }
+
+    private fun cancelSuggestions() {
+        suggestJob?.cancel()
+        suggestJob = null
+        _suggestions.value = emptyList()
     }
 
     private fun cancelPendingSearch() {
@@ -279,7 +339,7 @@ class OnlineSearchViewModel(
 
     /**
      * 预填关键词（首页搜索框带入）。
-     * 沿用输入的自动搜索逻辑，调用方也可随后调 [search] 立即搜索。
+     * 预填后显示联想词，调用方也可随后调 [search] 立即搜索。
      */
     fun prefillKeyword(value: String) {
         updateKeyword(value)
@@ -292,6 +352,7 @@ class OnlineSearchViewModel(
     /** 发起搜索（覆盖式）：重置全部平台状态后并行搜索 */
     fun search() {
         cancelPendingSearch()
+        cancelSuggestions()
         val keyword = _state.value.keyword.trim()
         rememberSearch(keyword)
         if (_state.value.searching && _state.value.searchedKeyword == keyword) return
@@ -300,11 +361,8 @@ class OnlineSearchViewModel(
 
     fun setCategory(category: SearchCategory) {
         if (_state.value.category == category) return
+        // 只切分类，不越权搜索未提交的输入；结果仍由 searchedKeyword 决定。
         _state.value = _state.value.copy(category = category)
-        if (_state.value.keyword.isNotBlank() && _state.value.keyword.trim() != _state.value.searchedKeyword) {
-            cancelPendingSearch()
-            search(_state.value.keyword.trim())
-        }
     }
 
     fun refreshLyrics() {
@@ -325,6 +383,7 @@ class OnlineSearchViewModel(
             _state.value = _state.value.copy(message = "请输入搜索关键词")
             return
         }
+        cancelSuggestions()
         submittedKeyword.value = keyword
         val requestSeq = ++searchSeq
         val historyVersion = historyGeneration
@@ -500,7 +559,11 @@ class OnlineSearchViewModel(
     }
 
     private companion object {
-        const val AUTO_SEARCH_DELAY_MS = 350L
+        const val SUGGEST_DELAY_MS = 200L
+        const val SUGGEST_TIMEOUT_MS = 2_500L
+        const val SUGGEST_CACHE_MS = 60_000L
+        const val SUGGEST_CACHE_SIZE = 32
+        const val SUGGEST_LIMIT = 8
         /** 默认每页条数；咪咕会固定返回 20（其 provider 内部处理） */
         const val DEFAULT_PAGE_SIZE = 20
 

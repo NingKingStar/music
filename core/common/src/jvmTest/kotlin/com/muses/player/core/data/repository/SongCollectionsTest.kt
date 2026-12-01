@@ -157,15 +157,41 @@ class SongCollectionsTest {
         assertTrue(SearchHistoryStore(data).entries.first().isEmpty())
     }
 
-    @Test fun `历史输入草稿替换但其他记录保留且最多三十条`() = verify { _, _, _, _, data ->
+    @Test fun `历史输入草稿替换但其他记录保留且最多二十条`() = verify { _, _, _, _, data ->
         val history = SearchHistoryStore(data)
         history.record("旧搜索"); history.record("周"); history.record("周杰伦", replaceDraft = "周")
         assertEquals(listOf("周杰伦", "旧搜索"), history.entries.first())
         repeat(35) { history.record("关键词$it") }
-        assertEquals(30, history.entries.first().size)
+        assertEquals(20, history.entries.first().size)
         assertEquals("关键词34", history.entries.first().first())
         history.record("   ")
-        assertEquals(30, history.entries.first().size)
+        assertEquals(20, history.entries.first().size)
+    }
+
+    @Test fun `升级后旧历史立即截断且保存单删不会补回较旧记录`() = verify { _, _, _, _, data ->
+        val key = stringPreferencesKey("recent_searches_v1")
+        val history = SearchHistoryStore(data)
+        for (size in 21..30) {
+            val legacy = (1..size).map { "已记录$it" }
+            val recent = legacy.take(20)
+            data.edit { it[key] = Json.encodeToString(legacy) }
+            assertEquals(recent, history.entries.first())
+            history.remove(recent.first())
+            assertEquals(recent.drop(1), history.entries.first())
+            assertEquals(recent.drop(1), Json.decodeFromString<List<String>>(data.data.first()[key]!!))
+
+            data.edit { it[key] = Json.encodeToString(legacy) }
+            history.record("已记录2")
+            val promoted = listOf("已记录2") + recent.filterNot { it == "已记录2" }
+            assertEquals(promoted, history.entries.first())
+            assertEquals(promoted, Json.decodeFromString<List<String>>(data.data.first()[key]!!))
+        }
+        history.record("新搜索")
+        assertEquals(20, history.entries.first().size)
+        assertEquals("新搜索", history.entries.first().first())
+        history.clear()
+        assertNull(data.data.first()[key])
+        assertTrue(history.entries.first().isEmpty())
     }
 
     @Test fun `不同音质文件都保留且重建仓库清理任务不丢下载`() = verify { _, _, downloads, _, data ->

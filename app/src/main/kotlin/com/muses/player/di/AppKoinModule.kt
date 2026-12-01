@@ -9,6 +9,8 @@ import com.muses.player.core.ai.di.aiModule
 import com.muses.player.core.lxsdk.di.lxSdkModule
 import com.muses.player.core.media.playback.playbackModule
 import com.muses.player.core.search.di.searchModule
+import com.muses.player.core.search.KuwoSearchSuggestionProvider
+import com.muses.player.core.search.SearchSuggestionProvider
 import com.muses.player.core.scrape.di.scrapeModule
 // U11：webdavCoreModule（Ktor 客户端/AuthRegistry/限流器跨平台绑定）+ webdavModule（OkHttp 流播绑定）
 import com.muses.player.core.webdav.webdavCoreModule
@@ -30,6 +32,7 @@ import org.koin.dsl.module
 
 /** app 平台绑定（U22）：BuildConfig 版本号注入共享壳（桌面侧由 DesktopRuntime 同源绑定）。 */
 val appPlatformModule = module {
+    single<SearchSuggestionProvider> { KuwoSearchSuggestionProvider(get()) }
     single<AppVersionProvider> {
         object : AppVersionProvider {
             override val versionName: String = BuildConfig.VERSION_NAME

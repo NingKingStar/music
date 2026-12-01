@@ -46,14 +46,12 @@ class OnlineSearchHistoryTest {
         }
     }
 
-    @Test fun `自动搜索连续输入只留下最后的草稿词`() = scenario { vm, history ->
+    @Test fun `输入不写历史，提交才写入`() = scenario { vm, history ->
         vm.updateKeyword("周")
-        advanceTimeBy(1_551); runCurrent()
-        assertEquals("周", vm.state.value.searchedKeyword)
-        assertEquals(listOf("周"), history.entries.first(), vm.state.value.toString())
-        vm.updateKeyword("周杰伦")
-        advanceTimeBy(1_551); runCurrent()
-        assertEquals(listOf("周杰伦"), history.entries.first())
+        advanceTimeBy(2_000); runCurrent()
+        assertTrue(history.entries.first().isEmpty(), "只输入不提交不应写历史：${history.entries.first()}")
+        vm.search(); runCurrent()
+        history.entries.first { it == listOf("周") }
     }
 
     @Test fun `点击历史立即搜且清空不会被延迟回调恢复`() = scenario { vm, history ->
@@ -67,17 +65,17 @@ class OnlineSearchHistoryTest {
         assertTrue(history.entries.first().isEmpty())
     }
 
-    @Test fun `明确提交的词不会被后续输入当草稿删除`() = scenario { vm, history ->
+    @Test fun `提交后继续输入不会改动已记录的历史`() = scenario { vm, history ->
         vm.updateKeyword("晴天"); vm.search(); runCurrent()
         history.entries.first { "晴天" in it }
-        vm.updateKeyword("夜曲"); advanceTimeBy(1_551); runCurrent()
-        assertEquals(listOf("夜曲", "晴天"), history.entries.first())
+        vm.updateKeyword("夜曲"); advanceTimeBy(2_000); runCurrent()
+        assertEquals(listOf("晴天"), history.entries.first(), "未提交的输入不应进入历史")
     }
 
-    @Test fun `自动搜索不同歌曲保留两条完整历史`() = scenario { vm, history ->
-        vm.updateKeyword("晴天"); advanceTimeBy(1_551); runCurrent()
+    @Test fun `提交两次不同关键词保留两条历史`() = scenario { vm, history ->
+        vm.updateKeyword("晴天"); vm.search(); runCurrent()
         assertEquals(listOf("晴天"), history.entries.first())
-        vm.updateKeyword("夜曲"); advanceTimeBy(1_551); runCurrent()
+        vm.updateKeyword("夜曲"); vm.search(); runCurrent()
         assertEquals(listOf("夜曲", "晴天"), history.entries.first())
     }
 }
